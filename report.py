@@ -2,6 +2,11 @@ from models import ResearchReport
 from scoring import priority_label, priority_score
 
 
+def _cell(value: str) -> str:
+    """Make free text safe inside a Markdown table cell."""
+    return " ".join(str(value).split()).replace("|", "\\|")
+
+
 def render_markdown(report: ResearchReport) -> str:
     ranked = sorted(report.leads, key=priority_score, reverse=True)
     lines = [
@@ -18,9 +23,9 @@ def render_markdown(report: ResearchReport) -> str:
     for lead in ranked:
         score = priority_score(lead)
         lines.append(
-            f"| {score}/5 ({priority_label(score)}) | {lead.business_name} | "
-            f"{lead.town} | {lead.activity_status.replace('_', ' ')} | "
-            f"{lead.website_status.replace('_', ' ')} | {lead.reasoning} |"
+            f"| {score}/5 ({priority_label(score)}) | {_cell(lead.business_name)} | "
+            f"{_cell(lead.town)} | {lead.activity_status.replace('_', ' ')} | "
+            f"{lead.website_status.replace('_', ' ')} | {_cell(lead.reasoning)} |"
         )
 
     for lead in ranked:

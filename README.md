@@ -9,7 +9,7 @@
 [![Python](https://img.shields.io/badge/python-3.11%2B-16324F?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Search](https://img.shields.io/badge/live_search-Tavily-2E7D62?style=flat-square)](https://tavily.com/)
 [![Synthesis](https://img.shields.io/badge/synthesis-DeepSeek-CB8B3E?style=flat-square)](https://www.deepseek.com/)
-[![Scope](https://img.shields.io/badge/scope-Kentucky-6B4F3A?style=flat-square)](https://github.com/silascroe/bluegrass-hunter)
+[![Scope](https://img.shields.io/badge/scope-Kentucky-6B4F3A?style=flat-square)](https://github.com/tdotlab/bluegrass-hunter)
 
 </div>
 
@@ -59,7 +59,7 @@ The checked-in settlement index combines:
 - Deterministic deduplication and place classification.
 - Point-in-polygon filtering for named anchor towns.
 
-The current index contains **6,359 settlements**, of which **5,193 are searchable**. Historical places remain in the source data for provenance but are excluded from the search queue.
+The current index has **5,828 settlements**, of which **4,664 are searchable**. (The files hold 6,359 records; a town listed by both sources is merged into one when the index loads.) Historical places remain in the source data for provenance but are excluded from the search queue.
 
 Regenerate the local index with:
 
@@ -67,7 +67,7 @@ Regenerate the local index with:
 python scripts/build_place_index.py
 ```
 
-The region endpoint accepts either three to five anchors or an explicit list of settlements:
+The region endpoint accepts either three to five anchors, in any order, or an explicit list of settlements. Every town you name is searched, up to 20. A region is cut to `town_limit` towns, 5 unless you say otherwise. When several places share a name, add the county: `"Salem, Morgan"`.
 
 ```json
 {
@@ -95,7 +95,23 @@ That is what an agent is here: not a magic brain, but a sequence of jobs wired t
 python -m venv .venv
 source .venv/bin/activate
 pip install -e .
-cp .env.example .env
+cp .env.example .env    # then fill in your keys
+lead-research --category "independent plumbers" --location "Cynthiana, Kentucky"
+```
+
+The command reads `.env` and writes `reports/latest.md` and `reports/latest.json`.
+
+To run the API instead:
+
+```bash
+uvicorn main:app --env-file .env
+```
+
+To run the tests, which need no keys and make no web calls:
+
+```bash
+pip install -e ".[dev]"
+pytest
 ```
 
 Required environment variables:
@@ -112,7 +128,7 @@ Optional settings include `RESEARCH_TOKEN` and `LEAD_AGENT_MODEL`. Never commit 
 Readiness:
 
 ```bash
-curl https://your-service.onrender.com/health
+curl http://127.0.0.1:8000/health
 ```
 
 Single-location research:
@@ -144,6 +160,10 @@ If you want to understand the project without reading every Python file:
 - [Index-building script](scripts/build_place_index.py)
 - [The geography layer](geography.py)
 - [The research workflow](agent.py)
+
+## When something fails
+
+A failed search is skipped and counted in the report. A busy model server is asked again. If the second look at the candidates fails, you still get the first report, marked as not re-checked. Findings that were already paid for are never thrown away.
 
 ## Status
 

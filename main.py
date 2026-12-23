@@ -3,11 +3,13 @@ import asyncio
 import json
 import os
 import re
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
@@ -21,6 +23,7 @@ app = FastAPI(title="Bluegrass Hunter")
 
 
 OutputFormat = Literal["json", "markdown"]
+DEFAULT_TOWN_LIMIT = 5  # a region can hold hundreds of towns; towns named one by one are all searched
 
 
 class ResearchRequest(BaseModel):
@@ -38,7 +41,7 @@ class RegionResearchRequest(BaseModel):
     category: str = Field(min_length=2, max_length=120)
     anchors: list[str] | None = Field(default=None, min_length=3, max_length=5)
     count: int = Field(default=10, ge=1, le=50)
-    town_limit: int = Field(default=5, ge=1, le=20)
+    town_limit: int | None = Field(default=None, ge=1, le=20)
     settlement_names: list[str] | None = Field(default=None, max_length=20)
     verify: bool = False
     output_format: OutputFormat = "json"
@@ -46,8 +49,24 @@ class RegionResearchRequest(BaseModel):
 
 def _check_token(authorization: str | None) -> None:
     expected_token = os.getenv("RESEARCH_TOKEN")
-    if expected_token and authorization != f"Bearer {expected_token}":
+    if expected_token and not secrets.compare_digest(
+        (authorization or "").encode(), f"Bearer {expected_token}".encode()
+    ):
         raise HTTPException(status_code=401, detail="Missing or invalid research token")
+
+
+async def _run_pipeline(pipeline: Any) -> Any:
+    """Turn a failed search or model call into a 502 that says which one, not a bare 500."""
+    try:
+        return await pipeline
+    except httpx.HTTPStatusError as exc:
+        service = "model" if "deepseek" in str(exc.request.url) else "search"
+        detail = f"The {service} service returned HTTP {exc.response.status_code}."
+        raise HTTPException(status_code=502, detail=detail) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="A research service could not be reached.") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 def _artifact_filename(target: str, extension: str) -> str:
@@ -82,7 +101,9 @@ async def research(
     authorization: str | None = Header(default=None),
 ) -> Any:
     _check_token(authorization)
-    report = await run_research(request.category, request.location, request.count)
+    report = await _run_pipeline(
+        run_research(request.category, request.location, request.count)
+    )
     return _format_report(report, request.output_format)
 
 
@@ -119,7 +140,7 @@ async def research_region(
                 priority.get(item.get("place_status"), 3),
                 item["name"].casefold(),
             ),
-        )[: request.town_limit]
+        )[: request.town_limit or DEFAULT_TOWN_LIMIT]
     else:
         raise HTTPException(
             status_code=400,
@@ -131,11 +152,13 @@ async def research_region(
             status_code=400,
             detail="The region produced no searchable settlements.",
         )
-    report = await run_region_research(
-        request.category,
-        settlements,
-        request.count,
-        verify=request.verify,
+    report = await _run_pipeline(
+        run_region_research(
+            request.category,
+            settlements,
+            request.count,
+            verify=request.verify,
+        )
     )
     return _format_report(report, request.output_format)
 
@@ -166,8 +189,12 @@ def cli() -> None:
     parser.add_argument("--output", default="reports/latest.md")
     parser.add_argument("--json-output", default="reports/latest.json")
     args = parser.parse_args()
+    load_dotenv(".env")  # keys already in the environment win
 
-    report = asyncio.run(run_research(args.category, args.location, args.count))
+    try:
+        report = asyncio.run(run_research(args.category, args.location, args.count))
+    except (RuntimeError, httpx.HTTPError) as exc:
+        parser.exit(1, f"error: {exc}\n")
 
     markdown_output = Path(args.output)
     markdown_output.parent.mkdir(parents=True, exist_ok=True)
