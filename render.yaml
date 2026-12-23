@@ -11,4 +11,4 @@ services:
       - key: RESEARCH_TOKEN
         generateValue: true
       - key: LEAD_AGENT_MODEL
-        value: deepseek-v4-flash
+        value: deepseek-flash

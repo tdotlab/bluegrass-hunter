@@ -282,7 +282,7 @@ The response must be a non-empty JSON object, even if the evidence is weak.
 Return no Markdown and no commentary outside the JSON object.
 """
     payload = {
-        "model": os.getenv("LEAD_AGENT_MODEL", "deepseek-v4-flash"),
+        "model": os.getenv("LEAD_AGENT_MODEL", "deepseek-flash"),
         "messages": [
             {"role": "system", "content": RESEARCH_INSTRUCTIONS},
             {"role": "user", "content": prompt},
@@ -320,7 +320,7 @@ Keep the same candidates unless the evidence proves one is a duplicate, wrong bu
 or outside the requested area. Do not return Markdown or commentary outside the JSON object.
 """
     payload = {
-        "model": os.getenv("LEAD_AGENT_MODEL", "deepseek-v4-flash"),
+        "model": os.getenv("LEAD_AGENT_MODEL", "deepseek-flash"),
         "messages": [
             {"role": "system", "content": VERIFICATION_INSTRUCTIONS},
             {"role": "user", "content": prompt},
@@ -442,7 +442,7 @@ Locality rules:
 Return no Markdown and no commentary outside the JSON object.
 """
     payload = {
-        "model": os.getenv("LEAD_AGENT_MODEL", "deepseek-v4-flash"),
+        "model": os.getenv("LEAD_AGENT_MODEL", "deepseek-flash"),
         "messages": [
             {"role": "system", "content": RESEARCH_INSTRUCTIONS},
             {"role": "user", "content": prompt},
