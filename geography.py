@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import subprocess
 import sys
@@ -43,13 +44,61 @@ class RegionExpansion(BaseModel):
     source_notes: list[str] = Field(default_factory=list)
 
 
+PLACE_PRIORITY = {
+    "incorporated_place": 0,
+    "census_designated_place": 1,
+    "unincorporated_populated_place": 2,
+}
+SAME_PLACE_KM = 10
+
+
 def _normalize_name(value: str) -> str:
-    value = re.sub(r"\s+", " ", value.strip()).casefold()
-    return re.sub(
-        r"\s+(city|town|village|borough|municipality|cdp)$",
-        "",
-        value,
+    return re.sub(r"\s+", " ", value.strip()).casefold()
+
+
+def _distance_km(first: dict[str, Any], second: dict[str, Any]) -> float:
+    lat1, lon1, lat2, lon2 = (
+        math.radians(float(item[key])) for item in (first, second) for key in ("latitude", "longitude")
     )
+    h = (
+        math.sin((lat2 - lat1) / 2) ** 2
+        + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    )
+    return 6371 * 2 * math.asin(math.sqrt(h))
+
+
+def _merge_sources(settlements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One record per place.
+
+    Most towns are in both sources: once from the Census, without a county, and once from USGS,
+    with one. Left apart, a region lists the town twice and pays to search it twice.
+    """
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for item in settlements:
+        by_name.setdefault(_normalize_name(item["name"]), []).append(item)
+
+    merged = []
+    for group in by_name.values():
+        kept: list[dict[str, Any]] = []
+        for item in sorted(group, key=lambda item: PLACE_PRIORITY.get(item.get("place_status"), 3)):
+            twin = next(
+                (
+                    other
+                    for other in kept
+                    if (not other.get("county") or not item.get("county") or other["county"] == item["county"])
+                    and other.get("searchable", True) == item.get("searchable", True)
+                    and _distance_km(other, item) <= SAME_PLACE_KM
+                ),
+                None,
+            )
+            if twin is None:
+                kept.append(dict(item))
+                continue
+            twin["county"] = twin.get("county") or item.get("county")
+            for key in ("sources", "source_types"):
+                twin[key] = list(dict.fromkeys([*twin.get(key, []), *item.get(key, [])]))
+        merged.extend(kept)
+    return merged
 
 
 def _load_checked_in_parts(payload: dict[str, Any]) -> dict[str, Any]:
@@ -87,36 +136,68 @@ def _load_index() -> dict[str, Any]:
     if not DATA_PATH.exists():
         raise RuntimeError(f"Settlement index was not created at {DATA_PATH}.")
     payload = json.loads(DATA_PATH.read_text(encoding="utf-8"))
-    return _load_checked_in_parts(payload)
+    payload = _load_checked_in_parts(payload)
+    payload["settlements"] = _merge_sources(payload.get("settlements", []))
+    return payload
+
+
+def _find_place(query: str, settlements: list[dict[str, Any]]) -> dict[str, Any]:
+    """Resolve "Paris", "Paris, KY" or "Salem, Morgan" to one place, or say why that is not possible."""
+    name, *extras = [part.strip() for part in query.split(",") if part.strip()] or [query]
+    extras = [part for part in extras if part.casefold() not in {"ky", STATE_NAME.casefold()}]
+    county = re.sub(r"\s+county$", "", extras[0], flags=re.IGNORECASE) if extras else None
+
+    normalized = _normalize_name(name)
+    matches = [item for item in settlements if _normalize_name(item["name"]) == normalized]
+    if not matches:  # "Paris city" is how the Census writes Paris; "Cave City" is a name
+        stripped = re.sub(r"\s+(city|town|village|borough|municipality|cdp)$", "", normalized)
+        matches = [item for item in settlements if _normalize_name(item["name"]) == stripped]
+    if county:
+        matches = [item for item in matches if (item.get("county") or "").casefold() == county.casefold()]
+    if not matches:
+        raise ValueError(f"{query!r} was not found in the Kentucky settlement index.")
+
+    best = min(PLACE_PRIORITY.get(item.get("place_status"), 3) for item in matches)
+    matches = [item for item in matches if PLACE_PRIORITY.get(item.get("place_status"), 3) == best]
+    if len(matches) > 1:
+        counties = ", ".join(sorted({item.get("county") or "unknown" for item in matches}))
+        raise ValueError(
+            f'{query!r} is ambiguous: there is one in each of these counties: {counties}. '
+            f'Write it as "{name}, <County>".'
+        )
+    return matches[0]
+
+
+def needs_county(settlement: dict[str, Any]) -> bool:
+    """True when the bare town name would mean another place, or several."""
+    if not settlement.get("county"):
+        return False
+    searchable = [item for item in _load_index()["settlements"] if item.get("searchable", True)]
+    try:
+        return _find_place(settlement["name"], searchable).get("county") != settlement["county"]
+    except ValueError:
+        return True
 
 
 def _resolve_anchor(query: str, settlements: list[dict[str, Any]]) -> AnchorLocation:
-    normalized_query = _normalize_name(query.split(",")[0])
-    matches = [
-        item
-        for item in settlements
-        if _normalize_name(item["name"]) == normalized_query
-    ]
-    if not matches:
-        raise ValueError(
-            f"Anchor {query!r} is not in the Kentucky settlement index. "
-            "Use a named Kentucky town or add it to the index."
-        )
-
-    matches.sort(
-        key=lambda item: (
-            "incorporated_place" not in item.get("source_types", []),
-            "census_designated_place" not in item.get("source_types", []),
-            "historical" in item.get("name", "").casefold(),
-        )
-    )
-    match = matches[0]
+    match = _find_place(query, settlements)
     return AnchorLocation(
         query=query,
         display_name=f"{match['name']}, Kentucky",
         latitude=float(match["latitude"]),
         longitude=float(match["longitude"]),
     )
+
+
+def _ordered_polygon(anchors: list[AnchorLocation]) -> list[tuple[float, float]]:
+    """Walk the anchors around their middle, so the order they were typed in cannot cross the outline."""
+    middle_lon = sum(anchor.longitude for anchor in anchors) / len(anchors)
+    middle_lat = sum(anchor.latitude for anchor in anchors) / len(anchors)
+    ordered = sorted(
+        anchors,
+        key=lambda anchor: math.atan2(anchor.latitude - middle_lat, anchor.longitude - middle_lon),
+    )
+    return [(anchor.longitude, anchor.latitude) for anchor in ordered]
 
 
 def _point_in_polygon(
@@ -144,37 +225,19 @@ def _point_in_polygon(
 
 
 def select_settlements(names: list[str]) -> list[Settlement]:
-    index = _load_index()
-    searchable = [
-        item for item in index.get("settlements", [])
-        if item.get("searchable", True)
-    ]
-    priority = {
-        "incorporated_place": 0,
-        "census_designated_place": 1,
-        "unincorporated_populated_place": 2,
-    }
+    searchable = [item for item in _load_index().get("settlements", []) if item.get("searchable", True)]
     selected: list[Settlement] = []
-    missing: list[str] = []
+    problems: list[str] = []
     for requested in names:
-        normalized = _normalize_name(requested)
-        matches = [
-            item for item in searchable
-            if _normalize_name(item["name"]) == normalized
-        ]
-        if not matches:
-            missing.append(requested)
+        try:
+            settlement = Settlement.model_validate(_find_place(requested, searchable))
+        except ValueError as exc:
+            problems.append(str(exc))
             continue
-        match = sorted(
-            matches,
-            key=lambda item: (
-                priority.get(item.get("place_status"), 3),
-                item["name"].casefold(),
-            ),
-        )[0]
-        selected.append(Settlement.model_validate(match))
-    if missing:
-        raise ValueError(f"Settlements were not found in the Kentucky index: {missing}")
+        if settlement not in selected:
+            selected.append(settlement)
+    if problems:
+        raise ValueError(" ".join(problems))
     return selected
 
 
@@ -193,15 +256,14 @@ async def expand_region(anchor_queries: list[str]) -> RegionExpansion:
         _resolve_anchor(query, indexed_settlements)
         for query in anchor_queries
     ]
-    polygon = [
-        (anchor.longitude, anchor.latitude)
-        for anchor in anchors
-    ]
+    polygon = _ordered_polygon(anchors)
+    corners = {(anchor.longitude, anchor.latitude) for anchor in anchors}
 
     settlements = [
         Settlement.model_validate(item)
         for item in indexed_settlements
-        if _point_in_polygon(
+        if (float(item["longitude"]), float(item["latitude"])) not in corners
+        and _point_in_polygon(
             float(item["longitude"]), float(item["latitude"]),
             polygon,
         )
@@ -219,6 +281,7 @@ async def expand_region(anchor_queries: list[str]) -> RegionExpansion:
         "Anchors and settlements were resolved from a locally generated Kentucky gazetteer index.",
         "The index combines USGS GNIS populated places with the 2025 U.S. Census Gazetteer.",
         "Historical GNIS places are retained in the source index but excluded from the searchable settlement queue.",
+        "The anchor towns themselves are not included; the region is what lies between them.",
         "Settlement inclusion uses deterministic point-in-polygon filtering; no LLM or live map query is involved.",
     ]
     return RegionExpansion(

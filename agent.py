@@ -1,16 +1,23 @@
 import asyncio
 import json
 import os
+import re
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
-from models import ResearchReport
+from geography import needs_county
+from models import Lead, ResearchReport
+from scoring import priority_score
 
 
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 TAVILY_URL = "https://api.tavily.com/search"
 VERIFICATION_LIMIT = 12
+MODEL_ATTEMPTS = 3
+RETRY_DELAY_SECONDS = 1.0
+RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
 RESEARCH_INSTRUCTIONS = """
@@ -100,7 +107,11 @@ def _normalize_report(payload: dict[str, Any]) -> dict[str, Any]:
         "directory_only": "social_or_directory_only",
         "weak": "weak_website",
     }
-    for lead in payload.get("leads", []):
+    raw_leads = payload.get("leads") or []
+    if not isinstance(raw_leads, list):
+        raise ValueError("leads is not a list")
+    payload["leads"] = [lead for lead in raw_leads if isinstance(lead, dict)]
+    for lead in payload["leads"]:
         status = lead.get("website_status")
         if isinstance(status, str):
             lead["website_status"] = website_status_aliases.get(status, status)
@@ -110,7 +121,7 @@ def _normalize_report(payload: dict[str, Any]) -> dict[str, Any]:
         lead["contradictions"] = _as_string_list(lead.get("contradictions"))
 
     exclusions = []
-    for item in payload.get("exclusions", []):
+    for item in _as_items(payload.get("exclusions")):
         if isinstance(item, str):
             exclusions.append(item)
         elif isinstance(item, dict):
@@ -123,6 +134,40 @@ def _normalize_report(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _as_items(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else [value] if value else []
+
+
+def _parse_report(payload: Any) -> ResearchReport:
+    """Keep every usable lead. A malformed one becomes an exclusion that says what was wrong."""
+    if not isinstance(payload, dict):
+        raise ValueError("the reply is not a JSON object")
+    payload = _normalize_report(payload)
+    exclusions = payload["exclusions"]
+    leads = []
+    for raw in payload["leads"]:
+        name = raw.get("business_name") or "Unnamed lead"
+        try:
+            lead = Lead.model_validate(raw)
+        except ValidationError as exc:
+            fields = ", ".join(sorted({str(error["loc"][0]) for error in exc.errors() if error["loc"]}))
+            exclusions.append(f"{name}: dropped, the model's record was malformed ({fields})")
+            continue
+        if lead.locality_tier == "tier_c_regional_or_unclear":
+            # The prompt asks the model to leave these out. The rule should not depend on it.
+            exclusions.append(f"{name} ({lead.town}): locality regional or unclear")
+            continue
+        leads.append(lead)
+    if payload["leads"] and not leads and not any("locality regional" in item for item in exclusions):
+        raise ValueError("every lead was malformed")
+    return ResearchReport(
+        target=str(payload.get("target") or ""),
+        method_note=str(payload.get("method_note") or ""),
+        leads=leads,
+        exclusions=exclusions,
+    )
+
+
 async def _search_tavily(
     query: str,
     client: httpx.AsyncClient,
@@ -130,9 +175,8 @@ async def _search_tavily(
 ) -> list[dict[str, Any]]:
     response = await client.post(
         TAVILY_URL,
-        headers={"Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {_required_env('TAVILY_API_KEY')}"},
         json={
-            "api_key": _required_env("TAVILY_API_KEY"),
             "query": query,
             "topic": "general",
             "search_depth": "basic",
@@ -145,18 +189,33 @@ async def _search_tavily(
     return response.json().get("results", [])
 
 
-async def _collect_evidence(category: str, location: str) -> list[dict[str, Any]]:
+async def _gather_searches(searches: list[Any]) -> tuple[list[list[dict[str, Any]]], int]:
+    """Run searches together. A failed one counts as empty; if all failed, raise the first error."""
+    outcomes = await asyncio.gather(*searches, return_exceptions=True)
+    failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+    for failure in failures:
+        if not isinstance(failure, (httpx.HTTPError, ValueError)):
+            raise failure
+    if outcomes and len(failures) == len(outcomes):
+        raise RuntimeError(f"Every web search failed: {failures[0]}") from failures[0]
+    return [[] if isinstance(outcome, BaseException) else outcome for outcome in outcomes], len(failures)
+
+
+def _failure_note(failed: int, total: int) -> str:
+    return f" {failed} of {total} web searches failed and were skipped." if failed else ""
+
+
+async def _collect_evidence(category: str, location: str) -> tuple[list[dict[str, Any]], str]:
     queries = [
         f"{category} in {location}",
         f"{category} {location} contact phone",
         f"{category} {location} website Facebook Yelp BBB",
     ]
     async with httpx.AsyncClient(timeout=30) as client:
-        result_sets = await asyncio.gather(
-            *[_search_tavily(query, client) for query in queries]
+        result_sets, failed = await _gather_searches(
+            [_search_tavily(query, client) for query in queries]
         )
-
-    return _dedupe_evidence(result_sets)
+    return _dedupe_evidence(result_sets), _failure_note(failed, len(queries))
 
 
 def _dedupe_evidence(result_sets: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -177,38 +236,27 @@ def _dedupe_evidence(result_sets: list[list[dict[str, Any]]]) -> list[dict[str, 
     return evidence
 
 
-async def _collect_candidate_verification(
-    business_name: str,
-    town: str,
-    client: httpx.AsyncClient,
-) -> list[dict[str, Any]]:
-    queries = [
-        f'"{business_name}" "{town}" official website',
-        f'"{business_name}" "{town}" phone Facebook Google BBB',
-    ]
-    result_sets = await asyncio.gather(
-        *[_search_tavily(query, client, max_results=6) for query in queries]
-    )
-    return _dedupe_evidence(result_sets)
-
-
-async def _collect_verification_evidence(report: ResearchReport) -> dict[str, list[dict[str, Any]]]:
-    candidates = report.leads[:VERIFICATION_LIMIT]
-    async with httpx.AsyncClient(timeout=30) as client:
-        results = await asyncio.gather(
-            *[
-                _collect_candidate_verification(
-                    lead.business_name,
-                    lead.town,
-                    client,
-                )
-                for lead in candidates
-            ]
+async def _collect_verification_evidence(candidates: list[Lead]) -> dict[str, list[dict[str, Any]]]:
+    semaphore = asyncio.Semaphore(4)
+    searches = [
+        (f"{lead.business_name} | {lead.town}", query)
+        for lead in candidates
+        for query in (
+            f'"{lead.business_name}" "{lead.town}" official website',
+            f'"{lead.business_name}" "{lead.town}" phone Facebook Google BBB',
         )
-    return {
-        f"{lead.business_name} | {lead.town}": evidence
-        for lead, evidence in zip(candidates, results)
-    }
+    ]
+    async with httpx.AsyncClient(timeout=30) as client:
+
+        async def search(query: str) -> list[dict[str, Any]]:
+            async with semaphore:
+                return await _search_tavily(query, client, max_results=6)
+
+        result_sets, _ = await _gather_searches([search(query) for _, query in searches])
+    grouped: dict[str, list[list[dict[str, Any]]]] = {}
+    for (key, _), results in zip(searches, result_sets):
+        grouped.setdefault(key, []).append(results)
+    return {key: _dedupe_evidence(sets) for key, sets in grouped.items()}
 
 
 async def _ask_deepseek(
@@ -282,56 +330,60 @@ or outside the requested area. Do not return Markdown or commentary outside the 
         "thinking": {"type": "disabled"},
         "response_format": {"type": "json_object"},
     }
-    verified = await _complete_report(payload)
-    verified.method_note = (
-        f"{verified.method_note} This report used a discovery pass followed by "
-        f"candidate-specific verification for up to {VERIFICATION_LIMIT} leads."
-    )
-    return verified
+    return await _complete_report(payload)
 
 
 async def _complete_report(payload: dict[str, Any]) -> ResearchReport:
+    """Ask the model, retrying a busy server or an unusable reply. A refusal is raised at once."""
+    headers = {"Authorization": f"Bearer {_required_env('DEEPSEEK_API_KEY')}"}
+    problem: Exception | str = "no reply"
     async with httpx.AsyncClient(timeout=120) as client:
-        response = await client.post(
-            DEEPSEEK_URL,
-            headers={
-                "Authorization": f"Bearer {_required_env('DEEPSEEK_API_KEY')}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
-    response.raise_for_status()
-    content = response.json()["choices"][0]["message"]["content"]
-
-    if not content or not content.strip():
-        payload["temperature"] = 0
-        async with httpx.AsyncClient(timeout=120) as retry_client:
-            retry_response = await retry_client.post(
-                DEEPSEEK_URL,
-                headers={
-                    "Authorization": f"Bearer {_required_env('DEEPSEEK_API_KEY')}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-        retry_response.raise_for_status()
-        content = retry_response.json()["choices"][0]["message"]["content"]
-
-    if not content or not content.strip():
-        raise RuntimeError("DeepSeek returned an empty report after retry")
-    return ResearchReport.model_validate(_normalize_report(json.loads(content)))
+        for attempt in range(MODEL_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(RETRY_DELAY_SECONDS * attempt)
+                payload = {**payload, "temperature": 0.3}  # a fresh sample, not the same one again
+            try:
+                response = await client.post(DEEPSEEK_URL, headers=headers, json=payload)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in RETRYABLE_STATUSES:
+                    raise
+                problem = exc
+                continue
+            except httpx.TransportError as exc:
+                problem = exc
+                continue
+            try:
+                choice = response.json()["choices"][0]
+                content = choice["message"]["content"] or ""
+            except (ValueError, LookupError, TypeError):
+                problem = "the reply was not a chat completion"
+                continue
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError(
+                    "The model ran out of space before finishing the report. "
+                    "Ask for fewer businesses or fewer towns."
+                )
+            try:
+                return _parse_report(json.loads(content))
+            except ValueError as exc:  # includes malformed JSON
+                problem = f"unusable report ({str(exc)[:200]})" if content.strip() else "empty reply"
+    if isinstance(problem, httpx.HTTPError):
+        raise problem
+    raise RuntimeError(f"The model failed {MODEL_ATTEMPTS} times: {problem}")
 
 
 async def _collect_region_evidence(
     category: str,
     settlements: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], str]:
     semaphore = asyncio.Semaphore(4)
 
     async with httpx.AsyncClient(timeout=30) as client:
         async def search_town(settlement: dict[str, Any]) -> list[dict[str, Any]]:
             town = settlement["name"]
-            query = f'"{category}" "{town}, Kentucky" local business'
+            place = f"{town}, {settlement['county']} County" if needs_county(settlement) else town
+            query = f'"{category}" "{place}, Kentucky" local business'
             async with semaphore:
                 results = await _search_tavily(query, client, max_results=6)
             evidence = _dedupe_evidence([results])
@@ -341,10 +393,10 @@ async def _collect_region_evidence(
                 item["place_status"] = settlement.get("place_status")
             return evidence
 
-        batches = await asyncio.gather(
-            *[search_town(settlement) for settlement in settlements]
+        batches, failed = await _gather_searches(
+            [search_town(settlement) for settlement in settlements]
         )
-        return [item for batch in batches for item in batch]
+        return [item for batch in batches for item in batch], _failure_note(failed, len(settlements))
 
 
 async def _ask_deepseek_region(
@@ -403,50 +455,72 @@ Return no Markdown and no commentary outside the JSON object.
     return await _complete_report(payload)
 
 
+def _name_key(name: str) -> str:
+    """Business name without case, punctuation or legal suffix, so a respelling still matches."""
+    noise = {"llc", "inc", "co", "corp", "company", "ltd", "the", "and"}
+    return " ".join(word for word in re.findall(r"[a-z0-9]+", name.casefold()) if word not in noise)
+
+
+async def _verify(category: str, location: str, report: ResearchReport) -> ResearchReport:
+    """Re-check the first candidates. Never lose what discovery already found and paid for."""
+    candidates, rest = report.leads[:VERIFICATION_LIMIT], report.leads[VERIFICATION_LIMIT:]
+    shortlist = report.model_copy(update={"leads": candidates})
+    try:
+        evidence = await _collect_verification_evidence(candidates)
+        verified = await _ask_deepseek_verification(category, location, shortlist, evidence)
+    except (RuntimeError, httpx.HTTPError) as exc:
+        report.method_note += " Verification failed, so nothing here was re-checked."
+        report.exclusions.append(f"Verification failed: {exc}")
+        return report
+
+    answered = {_name_key(lead.business_name) for lead in verified.leads}
+    reasons = [f" {_name_key(item)} " for item in verified.exclusions]
+    for lead in candidates:
+        key = _name_key(lead.business_name)
+        if key not in answered and not any(f" {key} " in reason for reason in reasons):
+            lead.verification_notes = "Not re-verified: the verification reply left this candidate out."
+            verified.leads.append(lead)
+    for lead in rest:
+        lead.verification_notes = f"Not re-verified: outside the first {VERIFICATION_LIMIT} candidates."
+    verified.leads.extend(rest)
+    verified.exclusions = list(dict.fromkeys([*report.exclusions, *verified.exclusions]))
+    verified.method_note = (
+        f"{report.method_note} Then up to {VERIFICATION_LIMIT} candidates were re-checked "
+        "with searches for each business."
+    )
+    return verified
+
+
 async def run_region_research(
     category: str,
     settlements: list[dict[str, Any]],
     count: int,
     verify: bool = False,
 ) -> ResearchReport:
-    evidence = await _collect_region_evidence(category, settlements)
+    evidence, failures = await _collect_region_evidence(category, settlements)
     report = await _ask_deepseek_region(category, settlements, count, evidence)
+    towns = ", ".join(settlement["name"] for settlement in settlements)
     report.method_note = (
         f"{report.method_note} This run searched {len(settlements)} settlements "
-        "individually using exact town-qualified queries."
+        f"individually using exact town-qualified queries.{failures}"
     )
-    if not verify or not report.leads:
-        return report
-    verification_evidence = await _collect_verification_evidence(report)
-    verified = await _ask_deepseek_verification(
-        category,
-        ", ".join(settlement["name"] for settlement in settlements),
-        report,
-        verification_evidence,
-    )
-    verified.method_note = (
-        f"{verified.method_note} This report used discovery plus "
-        f"candidate-specific verification for up to {VERIFICATION_LIMIT} leads "
-        "across the selected settlements."
-    )
-    return verified
+    if verify and report.leads:
+        report = await _verify(category, towns, report)
+    return _finish(report, f"{category} in {towns}, Kentucky", count)
 
 
 async def run_research(category: str, location: str, count: int) -> ResearchReport:
-    discovery_evidence = await _collect_evidence(category, location)
-    initial_report = await _ask_deepseek(
-        category,
-        location,
-        count,
-        discovery_evidence,
-    )
-    if not initial_report.leads:
-        return initial_report
+    evidence, failures = await _collect_evidence(category, location)
+    report = await _ask_deepseek(category, location, count, evidence)
+    report.method_note += failures
+    if report.leads:
+        report = await _verify(category, location, report)
+    return _finish(report, f"{category} in {location}", count)
 
-    verification_evidence = await _collect_verification_evidence(initial_report)
-    return await _ask_deepseek_verification(
-        category,
-        location,
-        initial_report,
-        verification_evidence,
-    )
+
+def _finish(report: ResearchReport, target: str, count: int) -> ResearchReport:
+    """The title and the number of leads come from the request, not from the model."""
+    report.target = target
+    report.method_note = report.method_note.strip()
+    report.leads = sorted(report.leads, key=priority_score, reverse=True)[:count]
+    return report
